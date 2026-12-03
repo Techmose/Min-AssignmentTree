@@ -46,6 +46,24 @@ public class FastCacheEnumerator implements Enumerator {
     public int skippedInfeasible = 0;
     public int totalCalls = 0;
     public long totalTime = 0;
+    public int rootCost = 0;
+
+    /**
+     * Optional progress hook, called every {@code statsInterval} pops and
+     * once more when enumeration ends. BenchmarkJFR uses it to emit
+     * CacheStatsEvent; when null the only cost is one null check per pop.
+     */
+    public interface StatsListener {
+        void onStats(FastCacheEnumerator e, int pops, int frontierCost,
+                     int worstKeptCost, int queueSize, boolean last);
+    }
+    public StatsListener statsListener = null;
+    public int statsInterval = 1024;
+
+    public long tableSize()           { return table.size(); }
+    public long tableLookups()        { return table.lookups; }
+    public long tableProbes()         { return table.probes; }
+    public long tableHashCollisions() { return table.hashCollisions; }
 
     public FastCacheEnumerator(AssignmentProblem problem) {
         this(problem, 0x9E3779B97F4A7C15L);
@@ -82,6 +100,8 @@ public class FastCacheEnumerator implements Enumerator {
         FastState rootState = solver.solveFull();
         totalTime += System.nanoTime() - startTime;
         totalCalls++;
+        rootCost = rootState.cost;
+        int lastPoppedCost = rootState.cost;
 
         AssignmentSolution rootSolution = new AssignmentSolution(rootState.assignmentZeroIndexed(), rootState.cost);
         pq.qInsert(new FastZNode(rootSolution, rootState, true, 0, -1, null, 0L));
@@ -89,6 +109,7 @@ public class FastCacheEnumerator implements Enumerator {
         while (topK.size() < k && !pq.isEmpty()) {
             FastZNode node = (FastZNode) pq.qPopMin();
             topK.add(node.solution);
+            lastPoppedCost = node.solution.cost;
 
             int[] cur = node.solution.assignment;
             int startPos = node.startPos;
@@ -201,6 +222,16 @@ public class FastCacheEnumerator implements Enumerator {
                     pq.qReplaceMax(child);
                 }
             }
+
+            // counters now include this pop's children
+            if (statsListener != null && topK.size() % statsInterval == 0) {
+                statsListener.onStats(this, topK.size(), lastPoppedCost,
+                    pq.isEmpty() ? -1 : pq.peekMax().solution.cost, pq.size(), false);
+            }
+        }
+        if (statsListener != null) {
+            statsListener.onStats(this, topK.size(), lastPoppedCost,
+                pq.isEmpty() ? -1 : pq.peekMax().solution.cost, pq.size(), true);
         }
         printStats();
         return topK;

@@ -9,6 +9,7 @@ Typical use:
     python3 compare_murty.py --java-src ./java --fastmurty ./fastmurty --n 6
     python3 compare_murty.py --java-src ./java --fastmurty ./fastmurty --n 12 --k 500 --repeats 5
     python3 compare_murty.py --java-src ./java --fastmurty ./fastmurty --matrix my_matrix.txt --k 100
+    python3 compare_murty.py --java-src . --fastmurty fastmurty --java-class "LeanMurty:useCache=true" --n 8 --k 5000
 
 How the problems are made equivalent
 ------------------------------------
@@ -68,10 +69,12 @@ public class CompareDriver {
         for (int rep = 0; rep < repeats; rep++) {
             AssignmentProblem problem = new AssignmentProblem(matrix);
             __CLASS__ e = new __CLASS__(problem);
+__SETUP__
             long t0 = System.nanoTime();
             sols = e.enumerate(k);
             long t1 = System.nanoTime();
             System.out.printf("TIME %d%n", t1 - t0);
+            if (rep == repeats - 1) printCacheStats(e);
         }
         for (AssignmentSolution s : sols) {
             StringBuilder sb = new StringBuilder("SOL ").append(s.cost);
@@ -79,14 +82,37 @@ public class CompareDriver {
             System.out.println(sb);
         }
     }
+
+    // "STATS <hits> <misses>" if the enumerator has public cacheHits /
+    // cacheMisses fields (int or long); nothing for classes without a cache.
+    static void printCacheStats(Object e) {
+        long hits = -1, misses = -1;
+        try { hits   = ((Number) e.getClass().getField("cacheHits").get(e)).longValue(); }   catch (Exception ex) { }
+        try { misses = ((Number) e.getClass().getField("cacheMisses").get(e)).longValue(); } catch (Exception ex) { }
+        if (hits >= 0 && misses >= 0) System.out.printf("STATS %d %d%n", hits, misses);
+    }
+
+    // sets a public boolean/int/long/double field, e.g. useCache=true
+    static void setField(Object e, String name, String value) throws Exception {
+        java.lang.reflect.Field f = e.getClass().getField(name);
+        Class<?> t = f.getType();
+        if (t == boolean.class)     f.setBoolean(e, Boolean.parseBoolean(value));
+        else if (t == int.class)    f.setInt(e, Integer.parseInt(value));
+        else if (t == long.class)   f.setLong(e, Long.parseLong(value));
+        else if (t == double.class) f.setDouble(e, Double.parseDouble(value));
+        else throw new IllegalArgumentException("can't set field " + name + " of type " + t);
+    }
 }
 """
 
 
-def build_java(java_src, build_dir, java_class):
+def build_java(java_src, build_dir, java_class, settings=None):
+    """settings: optional {field: value} of public fields to set on each new enumerator."""
     driver_path = os.path.join(build_dir, "CompareDriver.java")
+    setup = "\n".join(f'            setField(e, "{name}", "{value}");'
+                      for name, value in (settings or {}).items())
     with open(driver_path, "w") as f:
-        f.write(JAVA_DRIVER.replace("__CLASS__", java_class))
+        f.write(JAVA_DRIVER.replace("__CLASS__", java_class).replace("__SETUP__", setup))
     sources = [os.path.join(java_src, f) for f in os.listdir(java_src) if f.endswith(".java")]
     if not sources:
         sys.exit(f"No .java files found in {java_src}")
@@ -104,14 +130,26 @@ def run_java(build_dir, matrix_path, k, repeats, java_opts):
     if res.returncode != 0:
         sys.exit("Java run failed:\n" + res.stderr + res.stdout)
 
-    times, sols = [], []
+    times, sols, stats = [], [], None
     for line in res.stdout.splitlines():
         if line.startswith("TIME "):
             times.append(int(line.split()[1]) * 1e-9)
         elif line.startswith("SOL "):
             parts = list(map(int, line.split()[1:]))
             sols.append((parts[0], tuple(parts[1:])))
-    return sols, times, wall
+        elif line.startswith("STATS "):
+            hits, misses = map(int, line.split()[1:3])
+            if hits + misses > 0:          # 0/0 = cache switched off
+                stats = (hits, misses)
+    return sols, times, wall, stats
+
+
+def parse_java_entry(entry):
+    """'Class:a=1,b=2' -> ('Class', {'a': '1', 'b': '2'}, 'Class(a=1+b=2)')."""
+    cls, _, opts = entry.partition(":")
+    settings = dict(o.split("=", 1) for o in opts.split(",") if o) if opts else {}
+    label = cls + (f"({'+'.join(f'{k}={v}' for k, v in settings.items())})" if settings else "")
+    return cls.strip(), settings, label
 
 
 # ----------------------------------------------------------------------
@@ -303,7 +341,8 @@ def main():
     p.add_argument("--fastmurty", required=True, help="path to the fastmurty repo (with mhtda.so built)")
     p.add_argument("--java-class", default="MurtyEnumerator",
                    help="any enumerator class with a (AssignmentProblem) constructor and "
-                        "List<AssignmentSolution> enumerate(int k), e.g. FastCacheEnumerator")
+                        "List<AssignmentSolution> enumerate(int k), e.g. FastCacheEnumerator. "
+                        "Public fields can be set first: \"LeanMurty:useCache=true\"")
     p.add_argument("--matrix", help="text/CSV file with an integer square matrix (overrides --n)")
     p.add_argument("--n", type=int, default=6, help="size of random matrix")
     p.add_argument("--k", type=int, help="number of solutions (default: n!, capped at 5040 unless given)")
@@ -330,15 +369,17 @@ def main():
         k = nfact
 
     fm = load_fastmurty(args.fastmurty)
-    print(f"n={n}  k={k}  java class={args.java_class}  fastmurty sparse build={fm.sparse}")
+    java_class, java_settings, java_label = parse_java_entry(args.java_class)
+    print(f"n={n}  k={k}  java class={java_label}  fastmurty sparse build={fm.sparse}")
     if n <= 12:
         print("cost matrix:\n" + "\n".join("  " + " ".join(f"{v:4d}" for v in row) for row in C))
 
     with tempfile.TemporaryDirectory() as tmp:
         matrix_path = os.path.join(tmp, "matrix.txt")
         np.savetxt(matrix_path, C, fmt="%d")
-        build_java(args.java_src, tmp, args.java_class)
-        java_sols, java_times, java_wall = run_java(tmp, matrix_path, k, args.repeats, args.java_opts.split())
+        build_java(args.java_src, tmp, java_class, java_settings)
+        java_sols, java_times, java_wall, java_stats = run_java(tmp, matrix_path, k, args.repeats,
+                                                                args.java_opts.split())
 
     fm_sols, fm_times, S = run_fastmurty(fm, C, k, args.repeats)
 
@@ -347,6 +388,9 @@ def main():
     print(f"  java      : {min(java_times)*1e3:10.3f} ms / {np.mean(java_times)*1e3:10.3f} ms"
           f"   (process wall incl. JVM start: {java_wall:.2f} s)")
     print(f"  fastmurty : {min(fm_times)*1e3:10.3f} ms / {np.mean(fm_times)*1e3:10.3f} ms")
+    if java_stats is not None:
+        h, m = java_stats
+        print(f"  java cache: {h:,} hits, {m:,} misses ({100.0 * h / (h + m):.1f}% hit)")
     if min(fm_times) > 0:
         print(f"  ratio java/fastmurty (min): {min(java_times)/min(fm_times):.1f}x")
 

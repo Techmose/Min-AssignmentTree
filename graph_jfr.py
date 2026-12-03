@@ -15,11 +15,15 @@ import os, sys
 ALG_CSV   = "jfr_algorithms.csv"
 CPU_CSV   = "jfr_cpu.csv"
 STACK_CSV = "jfr_stacks.csv"
+CACHE_CSV = "jfr_cache_stats.csv"
 
 COLORS = {
-    "OG_FFFF": "#e15759",
-    "OG_TFFF": "#4e79a7",
-    "MURTY":   "#59a14f",
+    "OG_FFFF":    "#e15759",
+    "OG_TFFF":    "#4e79a7",
+    "MURTY":      "#59a14f",
+    "FAST_CACHE": "#f28e2b",
+    "LEAN":       "#76b7b2",
+    "LEAN_CACHE": "#b07aa1",
 }
 
 # ── Loaders ──────────────────────────────────────────────────────────────────
@@ -212,12 +216,149 @@ def plot_hotspots_by_n(df, algo, top_n=10):
     plt.show()
 
 
+# ── Plot 6: Cache hit rate over time (from CacheStatsEvent) ───────────────────
+
+def cache_windows(df):
+    """
+    CacheStatsEvent counters are cumulative; turn each run's samples into
+    per-window rates by differencing consecutive samples.
+    """
+    out = []
+    keys = ["file", "algorithm", "n", "k"]
+    for _, g in df.groupby(keys):
+        g = g.sort_values("pops").copy()
+        d = g[["pops", "hits", "misses", "pruned", "solves", "lookups", "probes"]].diff()
+        # the first sample's window starts at zero
+        d.iloc[0] = g[["pops", "hits", "misses", "pruned", "solves", "lookups", "probes"]].iloc[0]
+        lookups_w = d["hits"] + d["misses"]
+        g["progress_pct"]      = 100.0 * g["pops"] / g["k"]
+        g["hit_rate_window"]   = 100.0 * d["hits"] / lookups_w.where(lookups_w > 0)
+        g["hit_rate_cum"]      = 100.0 * g["hits"] / (g["hits"] + g["misses"]).where(lambda s: s > 0)
+        g["solves_per_pop"]    = d["solves"] / d["pops"].where(d["pops"] > 0)
+        g["pruned_pct_misses"] = 100.0 * d["pruned"] / d["misses"].where(d["misses"] > 0)
+        g["probes_per_lookup"] = d["probes"] / d["lookups"].where(d["lookups"] > 0)
+        g["gap_pct"]           = 100.0 * (g["frontier_cost"] - g["root_cost"]) / g["root_cost"]
+        out.append(g)
+    return pd.concat(out, ignore_index=True) if out else df
+
+
+def plot_cache_hit_rate(df):
+    """
+    The headline cache plot, one figure per (algorithm, k):
+      left : % of lookups that hit vs. missed over the run, one line per n
+             (miss % is just 100 - hit %)
+      right: overall hit / miss split for the whole run, one bar per n
+    """
+    if df is None or df.empty:
+        print("No cache-stats rows — skipping cache plots.")
+        return
+    df = cache_windows(df)
+    cmap = plt.get_cmap("viridis")
+
+    for algo in sorted(df["algorithm"].unique()):
+        a = df[df["algorithm"] == algo]
+        for k in sorted(a["k"].unique()):
+            sub = a[a["k"] == k]
+            ns  = sorted(sub["n"].unique())
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5),
+                                           gridspec_kw={"width_ratios": [2, 1]})
+
+            hit_tot, miss_tot = [], []
+            for i, n in enumerate(ns):
+                g = sub[sub["n"] == n].sort_values("pops")
+                ax1.plot(g["progress_pct"], g["hit_rate_window"],
+                         label=f"n={n}", color=cmap(i / max(1, len(ns) - 1)), linewidth=1.8)
+                last = g.iloc[-1]
+                total = last["hits"] + last["misses"]
+                hit_tot.append(100.0 * last["hits"] / total if total else 0)
+                miss_tot.append(100.0 - hit_tot[-1] if total else 0)
+
+            ax1.set_xlabel("% of k solutions found")
+            ax1.set_ylabel("Cache hit rate (%)  —  miss rate = 100 − this")
+            ax1.set_ylim(0, 100)
+            ax1.set_title("Hit rate during the run")
+            ax1.legend(title="Matrix size", fontsize=9)
+            ax1.grid(True, linestyle="--", alpha=0.5)
+
+            x = range(len(ns))
+            ax2.bar(x, hit_tot, color="#59a14f", label="Hit")
+            ax2.bar(x, miss_tot, bottom=hit_tot, color="#e15759", label="Miss")
+            for xi, h in zip(x, hit_tot):
+                ax2.text(xi, h / 2, f"{h:.0f}%", ha="center", va="center",
+                         color="white", fontsize=9, fontweight="bold")
+            ax2.set_xticks(list(x))
+            ax2.set_xticklabels([f"n={n}" for n in ns])
+            ax2.set_ylim(0, 100)
+            ax2.set_ylabel("% of cache lookups")
+            ax2.set_title("Whole-run hit / miss split")
+            ax2.legend(loc="upper right", fontsize=9)
+
+            fig.suptitle(f"{algo} — cache hit / miss rate (k = {k:,})",
+                         fontsize=14, fontweight="bold")
+            plt.tight_layout()
+            out = f"plot_cache_hitrate_{algo}_k{k}.png"
+            plt.savefig(out, dpi=150)
+            print(f"Saved: {out}")
+            plt.show()
+
+
+def plot_cache_stats(df):
+    if df is None or df.empty:
+        print("No cache-stats rows — skipping cache plots.")
+        return
+    df = cache_windows(df)
+    cmap = plt.get_cmap("viridis")
+
+    for algo in sorted(df["algorithm"].unique()):
+        a = df[df["algorithm"] == algo]
+        for k in sorted(a["k"].unique()):
+            sub = a[a["k"] == k]
+            ns  = sorted(sub["n"].unique())
+            fig, axes = plt.subplots(2, 2, figsize=(14, 9))
+            panels = [
+                (axes[0, 0], "progress_pct", "hit_rate_window",   "% of k popped",         "Window hit rate (%)"),
+                (axes[0, 1], "gap_pct",      "hit_rate_window",   "Frontier cost above optimum (%)", "Window hit rate (%)"),
+                (axes[1, 0], "progress_pct", "solves_per_pop",    "% of k popped",         "Solves per pop (window)"),
+                (axes[1, 1], "progress_pct", "pruned_pct_misses", "% of k popped",         "Pruned share of misses (%)"),
+            ]
+            for i, n in enumerate(ns):
+                g = sub[sub["n"] == n].sort_values("pops")
+                color = cmap(i / max(1, len(ns) - 1))
+                for ax, x, y, _, _ in panels:
+                    ax.plot(g[x], g[y], label=f"n={n}", color=color, linewidth=1.6)
+            for ax, _, _, xl, yl in panels:
+                ax.set_xlabel(xl); ax.set_ylabel(yl)
+                ax.grid(True, linestyle="--", alpha=0.5)
+            axes[0, 0].legend(title="Matrix size", fontsize=9)
+            fig.suptitle(f"{algo} — cache behaviour over the run (k = {k:,})",
+                         fontsize=14, fontweight="bold")
+            plt.tight_layout()
+            out = f"plot_cache_{algo}_k{k}.png"
+            plt.savefig(out, dpi=150)
+            print(f"Saved: {out}")
+            plt.show()
+
+    # one-line summary per run from its final sample
+    final = df.sort_values("pops").groupby(["algorithm", "n", "k"]).tail(1)
+    print("\nCache summary (final sample per run):")
+    print(f"{'algorithm':<12}{'n':>4}{'k':>9}{'hit %':>8}{'pruned/miss %':>15}"
+          f"{'solves':>11}{'table':>11}{'probes/lookup':>15}")
+    for _, r in final.sort_values(["algorithm", "k", "n"]).iterrows():
+        hm = r["hits"] + r["misses"]
+        print(f"{r['algorithm']:<12}{r['n']:>4}{r['k']:>9}"
+              f"{100.0 * r['hits'] / hm if hm else 0:>8.1f}"
+              f"{100.0 * r['pruned'] / r['misses'] if r['misses'] else 0:>15.1f}"
+              f"{r['solves']:>11}{r['table_size']:>11}"
+              f"{r['probes'] / r['lookups'] if r['lookups'] else 0:>15.2f}")
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     df_alg   = load(ALG_CSV)
     df_cpu   = load(CPU_CSV,   required=False)
     df_stack = load(STACK_CSV, required=False)
+    df_cache = load(CACHE_CSV, required=False)
 
     plot_duration_by_n(df_alg)
     plot_speedup(df_alg)
@@ -228,3 +369,11 @@ if __name__ == "__main__":
     if df_stack is not None:
         for algo in df_stack["algorithm"].unique():
             plot_hotspots_by_n(df_stack, algo)
+
+    plot_cache_hit_rate(df_cache)
+
+    # Extra 2x2 diagnostic figure (hit rate vs cost gap, solves per pop,
+    # pruned share of misses). Off by default; set True when you need it.
+    SHOW_CACHE_DIAGNOSTICS = False
+    if SHOW_CACHE_DIAGNOSTICS:
+        plot_cache_stats(df_cache)

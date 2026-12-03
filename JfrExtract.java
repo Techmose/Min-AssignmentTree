@@ -58,18 +58,24 @@ public class JfrExtract {
 
         try (PrintWriter algCsv   = new PrintWriter(new FileWriter("jfr_algorithms.csv"));
              PrintWriter cpuCsv   = new PrintWriter(new FileWriter("jfr_cpu.csv"));
-             PrintWriter stackCsv = new PrintWriter(new FileWriter("jfr_stacks.csv"))) {
+             PrintWriter stackCsv = new PrintWriter(new FileWriter("jfr_stacks.csv"));
+             PrintWriter cacheCsv = new PrintWriter(new FileWriter("jfr_cache_stats.csv"))) {
 
             algCsv.println("file,algorithm,n,k,duration_ms");
             cpuCsv.println("file,timestamp_ms,machineTotal,jvmUser,jvmSystem");
             stackCsv.println("file,algorithm,n,k,bucket_index,bucket_start_ms,class,method,sample_count,pct_of_bucket");
+            cacheCsv.println("file,algorithm,n,k,timestamp_ms,elapsed_ms,pops,hits,misses,pruned,skipped,solves,"
+                + "table_size,lookups,probes,hash_collisions,root_cost,frontier_cost,worst_kept_cost,queue_size,final");
+
+            int totalCacheRows = 0;
 
             for (Path jfrFile : jfrFiles) {
                 String fname = jfrFile.getFileName().toString();
                 System.out.println("  Processing: " + fname);
 
-                // ── Pass 1: collect AlgorithmEvent windows ───────────────────
+                // ── Pass 1: collect AlgorithmEvent windows + CacheStatsEvents ──
                 List<AlgoWindow> windows = new ArrayList<>();
+                int cacheRows = 0;
 
                 try (RecordingFile rf = new RecordingFile(jfrFile)) {
                     while (rf.hasMoreEvents()) {
@@ -86,11 +92,39 @@ public class JfrExtract {
                             windows.add(new AlgoWindow(algo, n, k, startMs, endMs, NUM_BUCKETS));
                             algCsv.printf("%s,%s,%d,%d,%.3f%n",
                                 fname, algo, n, k, (double)(endMs - startMs));
+
+                        } else if (type.equals("CacheStatsEvent") || type.endsWith(".CacheStatsEvent")) {
+                            cacheCsv.printf(Locale.ROOT,
+                                "%s,%s,%d,%d,%d,%.3f,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%b%n",
+                                fname,
+                                safeString(event, "algorithm"),
+                                safeInt(event, "n"),
+                                safeInt(event, "k"),
+                                event.getStartTime().toEpochMilli(),
+                                safeDouble(event, "elapsedMs"),
+                                safeInt(event, "pops"),
+                                safeLong(event, "hits"),
+                                safeLong(event, "misses"),
+                                safeLong(event, "pruned"),
+                                safeLong(event, "skipped"),
+                                safeLong(event, "solves"),
+                                safeLong(event, "tableSize"),
+                                safeLong(event, "lookups"),
+                                safeLong(event, "probes"),
+                                safeLong(event, "hashCollisions"),
+                                safeInt(event, "rootCost"),
+                                safeInt(event, "frontierCost"),
+                                safeInt(event, "worstKeptCost"),
+                                safeInt(event, "queueSize"),
+                                safeBoolean(event, "finalSample"));
+                            cacheRows++;
                         }
                     }
                 }
 
-                System.out.printf("    Found %d algorithm windows%n", windows.size());
+                totalCacheRows += cacheRows;
+                System.out.printf("    Found %d algorithm windows, %d cache-stats samples%n",
+                    windows.size(), cacheRows);
 
                 if (windows.isEmpty()) {
                     System.out.println("    WARNING: No AlgorithmEvents found — " +
@@ -184,11 +218,17 @@ public class JfrExtract {
                     }
                 }
             }
+
+            if (totalCacheRows == 0) {
+                System.out.println("  NOTE: no CacheStatsEvents found — jfr_cache_stats.csv has only a header. "
+                    + "Recordings made before CacheStatsEvent was added won't have them.");
+            }
         }
 
         System.out.println("Written: jfr_algorithms.csv");
         System.out.println("Written: jfr_cpu.csv");
         System.out.println("Written: jfr_stacks.csv");
+        System.out.println("Written: jfr_cache_stats.csv");
     }
 
     static String safeString(RecordedEvent e, String f) {
@@ -196,6 +236,15 @@ public class JfrExtract {
     }
     static int safeInt(RecordedEvent e, String f) {
         try { return e.getInt(f); } catch (Exception ex) { return -1; }
+    }
+    static long safeLong(RecordedEvent e, String f) {
+        try { return e.getLong(f); } catch (Exception ex) { return -1L; }
+    }
+    static double safeDouble(RecordedEvent e, String f) {
+        try { return e.getDouble(f); } catch (Exception ex) { return -1.0; }
+    }
+    static boolean safeBoolean(RecordedEvent e, String f) {
+        try { return e.getBoolean(f); } catch (Exception ex) { return false; }
     }
     static float safeFloat(RecordedEvent e, String f) {
         try { return e.getFloat(f); } catch (Exception ex) { return 0f; }
